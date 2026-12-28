@@ -19,12 +19,23 @@ for (int i = 0; i < args.Length; i++)
             size = parsedSize;
             i++;
             break;
+        case "--headless":
+        case "--live":
+            break;
+        case "-c" or "--ask" when i + 1 < args.Length:
+            i++;
+            break;
         case "--help":
             Console.WriteLine("videohub-router-dotnet [--host HOST] [--port 9990] [--size 16]");
-            return;
+            return 0;
         default:
             throw new ArgumentException($"Unknown or incomplete option: {args[i]}");
     }
+}
+
+if (port is < 1 or > 65535)
+{
+    throw new ArgumentOutOfRangeException(nameof(port), "Port must be between 1 and 65535.");
 }
 
 IRouterBackend backend = host is null

@@ -5,6 +5,7 @@ internal sealed class VideohubClient(string host, int port = 9990) : IRouterBack
 {
     private readonly RouterState _state = new();
     private readonly SemaphoreSlim _commands = new(1, 1);
+    private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly object _connectionGate = new();
     private TcpClient? _client;
     private NetworkStream? _stream;
@@ -12,39 +13,48 @@ internal sealed class VideohubClient(string host, int port = 9990) : IRouterBack
     private CancellationTokenSource? _readCancellation;
 
     public event Action? Changed;
+    public int Port => port;
     public RouterSnapshot Snapshot => _state.Snapshot("hardware", host);
 
     public async Task ConnectAsync(CancellationToken cancellationToken = default)
     {
-        lock (_connectionGate)
-        {
-            if (_client?.Connected == true)
-            {
-                return;
-            }
-        }
-
-        TcpClient client = new();
+        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await client.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            client.Dispose();
-            throw;
-        }
+            lock (_connectionGate)
+            {
+                if (_client?.Connected == true)
+                {
+                    return;
+                }
+            }
 
-        lock (_connectionGate)
-        {
-            _client = client;
-            _stream = client.GetStream();
-            _readCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            _state.SetConnected(true);
-        }
+            TcpClient client = new();
+            try
+            {
+                await client.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                client.Dispose();
+                throw;
+            }
 
-        Changed?.Invoke();
-        _ = ReadLoopAsync(client, _readCancellation.Token);
+            lock (_connectionGate)
+            {
+                _client = client;
+                _stream = client.GetStream();
+                _readCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                _state.SetConnected(true);
+            }
+
+            Changed?.Invoke();
+            _ = ReadLoopAsync(client, _readCancellation.Token);
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
     }
 
     public async Task RouteAsync(int output, int? videoInput, CancellationToken cancellationToken = default)
@@ -78,19 +88,30 @@ internal sealed class VideohubClient(string host, int port = 9990) : IRouterBack
     public async Task PingAsync(CancellationToken cancellationToken = default) =>
         await CommandAsync("PING", [], cancellationToken).ConfigureAwait(false);
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
-        lock (_connectionGate)
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
         {
-            _readCancellation?.Cancel();
-            _client?.Dispose();
-            _client = null;
-            _stream = null;
-            _state.SetConnected(false);
-        }
+            lock (_connectionGate)
+            {
+                _readCancellation?.Cancel();
+                _readCancellation?.Dispose();
+                _readCancellation = null;
+                _client?.Dispose();
+                _client = null;
+                _stream = null;
+                _pendingAck?.TrySetException(new IOException("The Videohub connection was closed."));
+                _pendingAck = null;
+                _state.SetConnected(false);
+            }
 
-        Changed?.Invoke();
-        return ValueTask.CompletedTask;
+            Changed?.Invoke();
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
     }
 
     private async Task CommandAsync(string header, IEnumerable<string> lines, CancellationToken cancellationToken)
@@ -106,22 +127,44 @@ internal sealed class VideohubClient(string host, int port = 9990) : IRouterBack
                 _pendingAck = acknowledgement;
             }
 
-            await stream.WriteAsync(BlockParser.Encode(header, lines), cancellationToken).ConfigureAwait(false);
             using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(5));
-            bool acknowledged;
             try
             {
-                acknowledged = await acknowledgement.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                throw new TimeoutException($"No ACK for {header} within five seconds.");
-            }
+                await stream.WriteAsync(BlockParser.Encode(header, lines), cancellationToken).ConfigureAwait(false);
+                bool acknowledged;
+                try
+                {
+                    acknowledged = await acknowledgement.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"No ACK for {header} within five seconds.");
+                }
 
-            if (!acknowledged)
+                if (!acknowledged)
+                {
+                    throw new InvalidOperationException($"The Videohub rejected the {header} command (NAK).");
+                }
+            }
+            catch
             {
-                throw new InvalidOperationException($"The Videohub rejected the {header} command (NAK).");
+                if (acknowledgement.Task.IsFaulted)
+                {
+                    _ = acknowledgement.Task.Exception;
+                }
+
+                throw;
+            }
+            finally
+            {
+                lock (_connectionGate)
+                {
+                    if (ReferenceEquals(_pendingAck, acknowledgement))
+                    {
+                        _pendingAck = null;
+                    }
+                }
             }
         }
         finally
@@ -134,6 +177,8 @@ internal sealed class VideohubClient(string host, int port = 9990) : IRouterBack
     {
         BlockParser parser = new();
         byte[] buffer = new byte[4096];
+        char[] characters = new char[Encoding.UTF8.GetMaxCharCount(buffer.Length)];
+        Decoder decoder = Encoding.UTF8.GetDecoder();
         try
         {
             NetworkStream stream = client.GetStream();
@@ -145,7 +190,8 @@ internal sealed class VideohubClient(string host, int port = 9990) : IRouterBack
                     break;
                 }
 
-                string text = Encoding.UTF8.GetString(buffer, 0, length);
+                int characterCount = decoder.GetChars(buffer.AsSpan(0, length), characters, flush: false);
+                string text = new(characters, 0, characterCount);
                 foreach (ProtocolBlock block in parser.Feed(text))
                 {
                     if (block.Signal is "ACK" or "NAK")
@@ -177,6 +223,7 @@ internal sealed class VideohubClient(string host, int port = 9990) : IRouterBack
         }
         finally
         {
+            CancellationTokenSource? completedRead = null;
             lock (_connectionGate)
             {
                 if (_client == client)
@@ -184,12 +231,15 @@ internal sealed class VideohubClient(string host, int port = 9990) : IRouterBack
                     _client.Dispose();
                     _client = null;
                     _stream = null;
+                    completedRead = _readCancellation;
+                    _readCancellation = null;
                     _state.SetConnected(false);
                     _pendingAck?.TrySetException(new IOException("The Videohub connection was dropped."));
                     _pendingAck = null;
                 }
             }
 
+            completedRead?.Dispose();
             Changed?.Invoke();
         }
     }

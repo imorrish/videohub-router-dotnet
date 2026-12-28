@@ -66,7 +66,7 @@ internal sealed class BlockParser
         if (head.EndsWith(':'))
         {
             string title = head[..^1].Trim();
-            if (title.Length > 0 && title.All(char.IsUpper))
+            if (title.Length > 0 && title.All(character => !char.IsLetter(character) || char.IsUpper(character)))
             {
                 return new ProtocolBlock(title, lines.Skip(1).ToArray());
             }

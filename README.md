@@ -23,8 +23,7 @@ Set the simulator size with `--size 8`. Hardware connections retry every five se
 ## Use
 
 Input ports appear across the top and output ports down the side. Select a cell to route an input to an output;
-updates from a connected router appear in the matrix. Select a port label to rename it. Output lock controls
-show the router's lock state and allow locking, unlocking, or force-unlocking an output.
-
-The simulator supports route disconnection; the hardware protocol does not define disconnecting an output.
-Port indices are 0-based in protocol commands (index 0 is chassis port 1).
+updates from a connected router appear in the matrix. Select a port label to rename it. Simulator routes can be
+cleared with the × beside an output label. Output lock states are shown, and outputs locked by another client cannot
+be changed.
+The hardware protocol does not define disconnecting an output. Port indices are 0-based (index 0 is chassis port 1).

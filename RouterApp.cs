@@ -5,9 +5,12 @@ internal sealed partial class RouterApp : App
 {
     private readonly IRouterBackend _backend;
     private readonly TextEditor _labelEditor = new();
+    private string[] _cachedInputs = [];
+    private string[] _cachedOutputs = [];
+    private string[,]? _routeLabels;
     private bool _editingInput;
     private int _editingPort = -1;
-    private string? _message;
+    private volatile string? _message;
 
     public RouterApp(IRouterBackend backend)
     {
@@ -26,6 +29,7 @@ internal sealed partial class RouterApp : App
     protected override void Render()
     {
         RouterSnapshot state = _backend.Snapshot;
+        EnsureRouteLabels(state);
         using (Content("Videohub Router").Pad(20).Gap(12))
         {
             using (Row().Gap(12).ItemsCenter())
@@ -33,8 +37,14 @@ internal sealed partial class RouterApp : App
                 using (Column().Grow().Gap(3))
                 {
                     Text("Videohub Router").Title().Bold();
-                    Text(state.Mode == "hardware" ? $"{state.Host}:{(_backend is VideohubClient ? 9990 : 9990)}" : "Simulator")
-                        .Small().Muted();
+                    if (_backend is VideohubClient client)
+                    {
+                        Text($"{state.Host}:{client.Port}").Small().Muted();
+                    }
+                    else
+                    {
+                        Text("Simulator").Small().Muted();
+                    }
                 }
 
                 Badge(state.Connected ? "CONNECTED" : "DISCONNECTED",
@@ -69,41 +79,60 @@ internal sealed partial class RouterApp : App
                         for (int input = 0; input < state.NumInputs; input++)
                         {
                             int index = input;
-                            Button($"{input + 1}", EditInputLabelCommand(index), ButtonKind.Link,
-                                label: $"Rename input {state.InputLabels[input]}").Width(44);
+                            string inputLabel = string.IsNullOrEmpty(state.InputLabels[input])
+                                ? $"In {input + 1}"
+                                : state.InputLabels[input];
+                            Button(inputLabel, EditInputLabelCommand(index), ButtonKind.Link,
+                                label: $"Rename input {inputLabel}", id: index).Width(84)
+                                .Ellipsis().Tooltip(inputLabel);
                         }
                     }
 
                     for (int output = 0; output < state.NumOutputs; output++)
                     {
                         int outputIndex = output;
+                        string outputLabel = string.IsNullOrEmpty(state.OutputLabels[output])
+                            ? $"Out {output + 1}"
+                            : state.OutputLabels[output];
                         using (Row(id: output).Gap(4).ItemsCenter())
                         {
                             using (Row().Width(180).Gap(4).ItemsCenter())
                             {
-                                Button($"{output + 1}: {state.OutputLabels[output]}",
+                                Text($"{output + 1}").Small().Muted();
+                                Button(outputLabel,
                                     EditOutputLabelCommand(outputIndex), ButtonKind.Link,
-                                    label: $"Rename output {state.OutputLabels[output]}").Grow();
-                                Button(state.Locks[output], ToggleLockCommand(outputIndex),
-                                    state.Locks[output] == "L" ? ButtonKind.Destructive : ButtonKind.Standard,
-                                    label: state.Locks[output] switch
-                                    {
-                                        "L" => $"Force unlock output {state.OutputLabels[output]}",
-                                        "O" => $"Unlock output {state.OutputLabels[output]}",
-                                        _ => $"Lock output {state.OutputLabels[output]}",
-                                    }).Width(40);
+                                    label: $"Rename output {outputLabel}", id: outputIndex).Grow();
+                                if (state.Mode == "simulator")
+                                {
+                                    Button("×", DisconnectCommand(outputIndex), ButtonKind.Link,
+                                        label: $"Disconnect {outputLabel}", id: "disconnect");
+                                }
+
+                                if (state.Locks[output] != "U")
+                                {
+                                    Text(state.Locks[output] == "L" ? "LOCKED" : "LOCKED BY YOU")
+                                        .Caption().TextColor(Colors.Warning);
+                                }
                             }
 
-                            for (int input = 0; input < state.NumInputs; input++)
+                            using (Row(role: Role.RadioGroup, label: $"Routes for {outputLabel}")
+                                .Gap(4).ItemsCenter())
                             {
-                                int inputIndex = input;
-                                bool selected = state.Routes[output] == input;
-                                bool lockedByOther = state.Locks[output] == "L";
-                                Button(selected ? "●" : "·",
-                                    lockedByOther ? null : RouteCommand(outputIndex, inputIndex),
-                                    selected ? ButtonKind.Primary : ButtonKind.Standard,
-                                    label: $"Route {state.InputLabels[input]} to {state.OutputLabels[output]}")
-                                    .Width(44);
+                                for (int input = 0; input < state.NumInputs; input++)
+                                {
+                                    int inputIndex = input;
+                                    bool selected = state.Routes[output] == input;
+                                    bool lockedByOther = state.Locks[output] == "L";
+                                    Command routeCommand = lockedByOther
+                                        ? LockedRouteCommand
+                                        : RouteCommand(outputIndex, inputIndex);
+                                    Button(selected ? "●" : "·",
+                                        routeCommand,
+                                        selected ? ButtonKind.Primary : ButtonKind.Standard,
+                                        label: _routeLabels![output, input],
+                                        id: inputIndex)
+                                        .Width(84).Role(Role.RadioButton, selected);
+                                }
                             }
                         }
                     }
@@ -137,6 +166,12 @@ internal sealed partial class RouterApp : App
     }
 
     [Command]
+    private async void Disconnect(int output)
+    {
+        await RunBackendCommand(() => _backend.RouteAsync(output, null));
+    }
+
+    [Command]
     private void EditInputLabel(int index) => BeginLabelEdit(true, index);
 
     [Command]
@@ -161,23 +196,10 @@ internal sealed partial class RouterApp : App
     private void CancelLabel() => _editingPort = -1;
 
     [Command]
-    private async void ToggleLock(int output)
-    {
-        RouterSnapshot state = _backend.Snapshot;
-        string next = state.Locks[output] switch
-        {
-            "O" => "U",
-            "L" => "F",
-            _ => "O",
-        };
-        await RunBackendCommand(() => _backend.SetLockAsync(output, next));
-    }
+    private async void Ping() => await RunBackendCommand(() => _backend.PingAsync());
 
     [Command]
-    private async void Ping() => await RunBackendCommand(_backend.PingAsync);
-
-    [Command]
-    private void ClearMessage() => _message = null;
+    private void LockedRoute() => _message = "This output is locked by another client.";
 
     private void BeginLabelEdit(bool input, int index)
     {
@@ -186,6 +208,33 @@ internal sealed partial class RouterApp : App
         _editingPort = index;
         _labelEditor.Value = input ? state.InputLabels[index] : state.OutputLabels[index];
         _message = null;
+    }
+
+    private void EnsureRouteLabels(RouterSnapshot state)
+    {
+        if (_routeLabels is not null &&
+            _cachedInputs.SequenceEqual(state.InputLabels) &&
+            _cachedOutputs.SequenceEqual(state.OutputLabels))
+        {
+            return;
+        }
+
+        _cachedInputs = (string[])state.InputLabels.Clone();
+        _cachedOutputs = (string[])state.OutputLabels.Clone();
+        _routeLabels = new string[state.NumOutputs, state.NumInputs];
+        for (int output = 0; output < state.NumOutputs; output++)
+        {
+            string outputLabel = string.IsNullOrEmpty(state.OutputLabels[output])
+                ? $"Out {output + 1}"
+                : state.OutputLabels[output];
+            for (int input = 0; input < state.NumInputs; input++)
+            {
+                string inputLabel = string.IsNullOrEmpty(state.InputLabels[input])
+                    ? $"In {input + 1}"
+                    : state.InputLabels[input];
+                _routeLabels[output, input] = string.Concat("Route ", inputLabel, " to ", outputLabel);
+            }
+        }
     }
 
     private async Task RunBackendCommand(Func<Task> action)
