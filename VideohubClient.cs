@@ -44,7 +44,7 @@ internal sealed class VideohubClient(string host, int port = 9990) : IRouterBack
             {
                 _client = client;
                 _stream = client.GetStream();
-                _readCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+_readCancellation = new CancellationTokenSource();
                 _state.SetConnected(true);
             }
 
