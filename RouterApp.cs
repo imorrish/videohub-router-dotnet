@@ -1,5 +1,6 @@
 using CushtyUI;
 using CushtyUI.Hosting;
+using System.Numerics;
 
 internal sealed partial class RouterApp : App
 {
@@ -11,6 +12,7 @@ internal sealed partial class RouterApp : App
     private bool _editingInput;
     private int _editingPort = -1;
     private volatile string? _message;
+    private Vector2 _matrixOffset;
 
     public RouterApp(IRouterBackend backend)
     {
@@ -64,6 +66,7 @@ internal sealed partial class RouterApp : App
 
             if (!state.DevicePresent)
             {
+                _matrixOffset = Vector2.Zero;
                 Text("Waiting for Videohub device status…").Muted();
             }
             else
@@ -71,67 +74,101 @@ internal sealed partial class RouterApp : App
                 Text($"{state.Model} · {state.NumInputs} inputs · {state.NumOutputs} outputs")
                     .Small().Muted();
 
-                using (Column().Grow().ScrollBoth().Gap(4))
+                const int labelWidth = 180;
+                const int headerHeight = 150;
+                const int cellSize = 44;
+                const int gap = 4;
+                int matrixWidth = Math.Max(0, state.NumInputs * (cellSize + gap) - gap);
+                using (Column().Grow().Gap(gap))
                 {
-                    using (Row().Gap(4).ItemsCenter())
+                    using (Row().Height(headerHeight).Gap(gap).ItemsEnd())
                     {
-                        Text("OUTPUT / INPUT").Width(180).Small().Bold();
-                        for (int input = 0; input < state.NumInputs; input++)
+                        Text("OUTPUT / INPUT").Width(labelWidth).Small().Bold();
+                        using (Column().Grow().Height(headerHeight).Clip())
                         {
-                            int index = input;
-                            string inputLabel = string.IsNullOrEmpty(state.InputLabels[input])
-                                ? $"In {input + 1}"
-                                : state.InputLabels[input];
-                            Button(inputLabel, EditInputLabelCommand(index), ButtonKind.Link,
-                                label: $"Rename input {inputLabel}", id: index).Width(84)
-                                .Ellipsis().Tooltip(inputLabel);
-                        }
-                    }
-
-                    for (int output = 0; output < state.NumOutputs; output++)
-                    {
-                        int outputIndex = output;
-                        string outputLabel = string.IsNullOrEmpty(state.OutputLabels[output])
-                            ? $"Out {output + 1}"
-                            : state.OutputLabels[output];
-                        using (Row(id: output).Gap(4).ItemsCenter())
-                        {
-                            using (Row().Width(180).Gap(4).ItemsCenter())
-                            {
-                                Text($"{output + 1}").Small().Muted();
-                                Button(outputLabel,
-                                    EditOutputLabelCommand(outputIndex), ButtonKind.Link,
-                                    label: $"Rename output {outputLabel}", id: outputIndex).Grow();
-                                if (state.Mode == "simulator")
-                                {
-                                    Button("×", DisconnectCommand(outputIndex), ButtonKind.Link,
-                                        label: $"Disconnect {outputLabel}", id: "disconnect");
-                                }
-
-                                if (state.Locks[output] != "U")
-                                {
-                                    Text(state.Locks[output] == "L" ? "LOCKED" : "LOCKED BY YOU")
-                                        .Caption().TextColor(Colors.Warning);
-                                }
-                            }
-
-                            using (Row(role: Role.RadioGroup, label: $"Routes for {outputLabel}")
-                                .Gap(4).ItemsCenter())
+                            using (Row().Width(matrixWidth).Height(headerHeight).Gap(gap)
+                                .Translate(-_matrixOffset.X, 0))
                             {
                                 for (int input = 0; input < state.NumInputs; input++)
                                 {
-                                    int inputIndex = input;
-                                    bool selected = state.Routes[output] == input;
-                                    bool lockedByOther = state.Locks[output] == "L";
-                                    Command routeCommand = lockedByOther
-                                        ? LockedRouteCommand
-                                        : RouteCommand(outputIndex, inputIndex);
-                                    Button(selected ? "●" : "·",
-                                        routeCommand,
-                                        selected ? ButtonKind.Primary : ButtonKind.Standard,
-                                        label: _routeLabels![output, input],
-                                        id: inputIndex)
-                                        .Width(84).Role(Role.RadioButton, selected);
+                                    int index = input;
+                                    string inputLabel = string.IsNullOrEmpty(state.InputLabels[input])
+                                        ? $"In {input + 1}"
+                                        : state.InputLabels[input];
+                                    using (Column(id: index).Width(cellSize).Height(headerHeight).KeepSize())
+                                    {
+                                        Button(inputLabel, EditInputLabelCommand(index), ButtonKind.Link,
+                                            label: $"Rename input {inputLabel}", id: index)
+                                            .Width(headerHeight).Height(cellSize).KeepSize()
+                                            .TransformOrigin(0, 0).Rotate(-90).Translate(0, headerHeight)
+                                            .Ellipsis().Tooltip(inputLabel);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    using (Row().Grow().Gap(gap))
+                    {
+                        using (Column().Width(labelWidth).Clip())
+                        {
+                            using (Column().Gap(gap).Translate(0, -_matrixOffset.Y))
+                            {
+                                for (int output = 0; output < state.NumOutputs; output++)
+                                {
+                                    int outputIndex = output;
+                                    string outputLabel = string.IsNullOrEmpty(state.OutputLabels[output])
+                                        ? $"Out {output + 1}"
+                                        : state.OutputLabels[output];
+                                    using (Row(id: output).Width(labelWidth).Height(cellSize).Gap(gap).ItemsCenter())
+                                    {
+                                        Text($"{output + 1}").Small().Muted();
+                                        Button(outputLabel,
+                                            EditOutputLabelCommand(outputIndex), ButtonKind.Link,
+                                            label: $"Rename output {outputLabel}", id: outputIndex).Grow();
+                                        if (state.Mode == "simulator")
+                                        {
+                                            Button("×", DisconnectCommand(outputIndex), ButtonKind.Link,
+                                                label: $"Disconnect {outputLabel}", id: "disconnect");
+                                        }
+
+                                        if (state.Locks[output] != "U")
+                                        {
+                                            Text(state.Locks[output] == "L" ? "LOCKED" : "LOCKED BY YOU")
+                                                .Caption().TextColor(Colors.Warning);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        using (Column(id: "matrix").Grow().ScrollBoth().Scrollbars().Gap(gap)
+                            .OnScroll(MatrixScrolledCommand))
+                        {
+                            for (int output = 0; output < state.NumOutputs; output++)
+                            {
+                                int outputIndex = output;
+                                string outputLabel = string.IsNullOrEmpty(state.OutputLabels[output])
+                                    ? $"Out {output + 1}"
+                                    : state.OutputLabels[output];
+                                using (Row(id: output, role: Role.RadioGroup, label: $"Routes for {outputLabel}")
+                                    .Width(matrixWidth).Height(cellSize).Gap(gap).ItemsCenter())
+                                {
+                                    for (int input = 0; input < state.NumInputs; input++)
+                                    {
+                                        int inputIndex = input;
+                                        bool selected = state.Routes[output] == input;
+                                        bool lockedByOther = state.Locks[output] == "L";
+                                        Command routeCommand = lockedByOther
+                                            ? LockedRouteCommand
+                                            : RouteCommand(outputIndex, inputIndex);
+                                        Button(selected ? "●" : "·",
+                                            routeCommand,
+                                            selected ? ButtonKind.Primary : ButtonKind.Standard,
+                                            label: _routeLabels![output, input],
+                                            id: inputIndex)
+                                            .Size(cellSize).KeepSize().Role(Role.RadioButton, selected);
+                                    }
                                 }
                             }
                         }
@@ -158,6 +195,9 @@ internal sealed partial class RouterApp : App
             }
         }
     }
+
+    [Command]
+    private void MatrixScrolled() => _matrixOffset = ScrollOffsetOf("matrix");
 
     [Command]
     private async void Route(int output, int input)
