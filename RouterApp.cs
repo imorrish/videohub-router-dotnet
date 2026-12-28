@@ -101,7 +101,7 @@ internal sealed partial class RouterApp : App
                                             label: $"Rename input {inputLabel}", id: index)
                                             .Width(headerHeight).Height(cellSize).KeepSize()
                                             .TransformOrigin(0, 0).Rotate(-90).Translate(0, headerHeight)
-                                            .Ellipsis().Tooltip(inputLabel);
+                                            .TextAlign(TextAlign.Start).Ellipsis().Tooltip(inputLabel);
                                     }
                                 }
                             }
